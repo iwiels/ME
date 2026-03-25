@@ -5,6 +5,11 @@ TranscriptionEngine — transcripción incremental con ventana deslizante.
 import queue
 import threading
 import time
+import os
+import subprocess
+import json
+import sys
+import librosa
 
 import numpy as np
 
@@ -13,11 +18,14 @@ class TranscriptionEngine:
     def __init__(self, config):
         self.config        = config
         self.on_transcript = None   # callback(text: str, is_partial: bool)
+        self.on_error      = None   # callback(msg: str)
+        self.on_file_done  = None   # callback()
         self._q            = queue.Queue()
         self._running      = False
         self._thread       = None
         self._model        = None
         self._ov_generation_config = None
+        self._cancel_file = False
 
         self._window_frames = int(
             self.config.SAMPLE_RATE * self.config.WINDOW_SECONDS
@@ -84,6 +92,244 @@ class TranscriptionEngine:
 
         print("✓ OpenVINO Whisper listo en Arc GPU")
         return ("ov", pipe)
+
+    def process_file(self, file_path):
+        """Transcribe un archivo de audio/video completo con diarización.
+        Transcripción: faster-whisper (timestamps precisos)
+        Diarización: pyannote (subprocess)
+        """
+        self._cancel_file = False
+        try:
+            # 1. Extraer audio si es necesario
+            audio_path = self._extract_audio(file_path)
+
+            # 2. Diarización en subprocess
+            if self._cancel_file: return
+            diarization_map = self._run_diarization(audio_path)
+
+            # 3. Transcripción con faster-whisper (timestamps precisos)
+            if self._cancel_file: return
+            self._transcribe_file_faster_whisper(audio_path, diarization_map)
+
+            # Limpiar archivo temporal si fue extraído
+            if audio_path != file_path and audio_path.endswith(".tmp.wav"):
+                os.remove(audio_path)
+
+        except Exception as e:
+            if self.on_error:
+                self.on_error(f"Error procesando archivo: {e}")
+            print(f"Error procesando archivo: {e}")
+        finally:
+            self._cancel_file = False
+            if self.on_file_done:
+                self.on_file_done()
+
+    def cancel_file_processing(self):
+        self._cancel_file = True
+
+    def _extract_audio(self, file_path):
+        """Extrae audio de un video usando ffmpeg."""
+        if file_path.lower().endswith((".wav", ".mp3", ".m4a", ".flac")):
+            return file_path
+        
+        target = file_path + ".tmp.wav"
+        cmd = [
+            "ffmpeg", "-y", "-i", file_path,
+            "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
+            target
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return target
+
+    def _transcribe_file_faster_whisper(self, audio_path, diarization_map=None):
+        """Transcribe archivo usando faster-whisper con timestamps precisos."""
+        from faster_whisper import WhisperModel
+
+        print("⏳ Cargando faster-whisper...")
+        model = WhisperModel(
+            self.config.WHISPER_MODEL,
+            device="cpu",
+            compute_type=self.config.COMPUTE_TYPE,
+            download_root=self.config.MODELS_DIR,
+            cpu_threads=8,
+        )
+
+        print("⏳ Transcribiendo archivo...")
+        segments, info = model.transcribe(
+            audio_path,
+            language=self.config.LANGUAGE,
+            beam_size=5,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters=dict(
+                min_silence_duration_ms=300,
+                speech_pad_ms=200,
+            ),
+        )
+
+        if self.on_transcript:
+            self.on_transcript(f"▶  Idioma: {info.language} ({info.language_probability:.0%})", False)
+
+        for segment in segments:
+            if self._cancel_file:
+                break
+            text = segment.text.strip()
+            if not text:
+                continue
+
+            ts = f"[{self._format_ts(segment.start)}]"
+            if diarization_map:
+                speaker = self._get_speaker(segment.start, segment.end, diarization_map)
+                formatted = f"{ts} [{speaker}] {text}"
+            else:
+                formatted = f"{ts} {text}"
+
+            if self.on_transcript:
+                self.on_transcript(formatted, False)
+
+        print("✓ Transcripción completada")
+
+    def _run_diarization(self, audio_path):
+        """Ejecuta diarización en subprocess con GPU Intel Arc (XPU).
+        Usa OCL_ICD_VENDORS=/dev/null para evitar conflicto LLVM.
+        """
+        token = getattr(self.config, "HF_TOKEN", None)
+        if not token:
+            print("⚠ HF_TOKEN no configurado en config.py. Saltando diarización.")
+            return None
+
+        helper_path = os.path.join(os.path.dirname(__file__), "diarize_helper.py")
+        python_bin = sys.executable
+
+        try:
+            print("⏳ Ejecutando diarización en GPU (subprocess)...")
+            # Preparar input JSON
+            input_data = json.dumps({"audio_path": audio_path, "token": token})
+
+            # Variables de entorno para el subprocess
+            env = os.environ.copy()
+            env["OCL_ICD_VENDORS"] = "/etc/OpenCL/vendors/intel_legacy1.icd"
+
+            result = subprocess.run(
+                [python_bin, helper_path],
+                input=input_data,
+                capture_output=True,
+                text=True,
+                timeout=600,  # 10 min max para GPU
+                env=env
+            )
+
+            if result.returncode != 0:
+                error_msg = result.stdout.strip() or result.stderr.strip()
+                print(f"⚠ Error en diarización subprocess: {error_msg}")
+                return None
+
+            # Parsear output JSON desde stdout
+            output = json.loads(result.stdout)
+            if "error" in output:
+                print(f"⚠ Error diarización: {output['error']}")
+                return None
+
+            segments = output.get("segments", [])
+            print(f"✓ Diarización completada: {len(segments)} segmentos")
+            return segments
+
+        except subprocess.TimeoutExpired:
+            print("⚠ Diarización timeout (5 min)")
+            return None
+        except Exception as e:
+            print(f"⚠ Error ejecutando diarización: {e}")
+            return None
+
+    def _transcribe_file_with_diarization(self, audio_path, diarization_map):
+        kind, model = self._model
+        
+        if kind == "ov":
+            print("⏳ Transcribiendo con OpenVINO (Intel Arc GPU)...")
+            # OpenVINO WhisperPipeline.generate no da timestamps por palabra aún en GenAI.
+            # Usaremos una estrategia de ventanas para procesar el archivo.
+            self._transcribe_openvino_file(audio_path, diarization_map)
+            return
+
+        print("⏳ Transcribiendo con faster-whisper (CPU)...")
+        segments, _ = model.transcribe(
+            audio_path,
+            language=self.config.LANGUAGE,
+            beam_size=5,
+            word_timestamps=True if diarization_map else False
+        )
+
+        for segment in segments:
+            if self._cancel_file:
+                break
+            text = segment.text.strip()
+            if not text:
+                continue
+            
+            speaker = "Unknown"
+            if diarization_map:
+                # Encontrar quién habló en este segmento (por mayoría de tiempo)
+                speaker = self._get_speaker(segment.start, segment.end, diarization_map)
+                formatted_text = f"[{speaker}] {text}"
+            else:
+                formatted_text = text
+            
+            if self.on_transcript:
+                self.on_transcript(formatted_text, False)
+
+    def _transcribe_openvino_file(self, audio_path, diarization_map):
+        """Procesa un archivo usando OpenVINO en fragmentos."""
+        import librosa
+        try:
+            # Cargar audio completo (16kHz)
+            audio, _ = librosa.load(audio_path, sr=self.config.SAMPLE_RATE)
+            
+            # Si no hay diarización, procesamos en trozos de 30s (máximo de Whisper)
+            chunk_size = 30 * self.config.SAMPLE_RATE
+            for i in range(0, len(audio), chunk_size):
+                if self._cancel_file: break
+                
+                chunk = audio[i : i + chunk_size]
+                if len(chunk) < 0.5 * self.config.SAMPLE_RATE: continue
+                
+                text = str(self._model[1].generate(chunk.tolist(), self._ov_generation_config)).strip()
+                if text:
+                    start_s = i / self.config.SAMPLE_RATE
+                    end_s = (i + len(chunk)) / self.config.SAMPLE_RATE
+                    
+                    ts_range = f"[{self._format_ts(start_s)} - {self._format_ts(end_s)}]"
+                    
+                    speaker = ""
+                    if diarization_map:
+                        speaker = f"[{self._get_speaker(start_s, end_s, diarization_map)}] "
+                    
+                    if self.on_transcript:
+                        self.on_transcript(f"{ts_range} {speaker}{text}", False)
+        except Exception as e:
+            print(f"Error en transcripción OpenVINO: {e}")
+            if self.on_error: self.on_error(f"Error OpenVINO: {e}")
+
+    def _format_ts(self, seconds):
+        m = int(seconds // 60)
+        s = int(seconds % 60)
+        return f"{m:02d}:{s:02d}"
+
+    def _get_speaker(self, start, end, diarization_map):
+        """Asigna un hablante a un segmento de tiempo."""
+        # Estrategia: el que más tiempo ocupe en el intervalo [start, end]
+        overlap = {}
+        for seg in diarization_map:
+            # Calcular solape
+            s = max(start, seg["start"])
+            e = min(end, seg["end"])
+            if s < e:
+                speaker = seg["speaker"]
+                overlap[speaker] = overlap.get(speaker, 0) + (e - s)
+        
+        if not overlap:
+            return "Speaker ?"
+        
+        return max(overlap, key=overlap.get)
 
     def _transcribe(self, audio: np.ndarray) -> str:
         kind, model = self._model

@@ -2,10 +2,25 @@
 """
 MeetScribe — Transcriptor por aplicación
 Elige qué app transcribir (Chrome, Teams, Zoom…) desde la UI.
+
+NOTA: torch NO se importa aquí para evitar conflicto LLVM con openvino.
+La diarización (pyannote) se ejecuta en un subprocess aislado.
 """
 
 import sys
 import signal
+import os
+
+os.environ["TORCH_LOGS"] = "-all"
+os.environ["PYTHONWARNINGS"] = "ignore"
+os.environ["OPENVINO_NO_LOG"] = "1"
+
+# OpenVINO sin torch en el mismo proceso
+try:
+    import openvino
+except (ImportError, Exception):
+    pass
+
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import Qt
 

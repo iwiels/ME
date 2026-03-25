@@ -43,3 +43,6 @@ logs/
 .DS_Store
 thumbs.db
 desktop.ini
+
+# Secrets
+.env

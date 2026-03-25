@@ -76,6 +76,17 @@ if [[ "$OV" =~ ^[Ss]$ ]]; then
         warn "Export OpenVINO falló. Se usará faster-whisper en CPU."
 fi
 
+# ── Diarización opcional ───────────────────────────────────────────
+echo ""
+read -rp "¿Instalar dependencias para Diarización de Hablantes? (torch + pyannote) [s/N]: " DIAR
+DIAR="${DIAR:-N}"
+if [[ "$DIAR" =~ ^[Ss]$ ]]; then
+    info "Instalando dependencias de Diarización (~2GB)..."
+    pip install torch pyannote.audio -q
+    log "Diarización instalada"
+    warn "Recuerda añadir tu HF_TOKEN en config.py para usar esta función."
+fi
+
 deactivate
 
 # ── run.sh ─────────────────────────────────────────────────────────
