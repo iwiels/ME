@@ -92,12 +92,11 @@ pip install openvino openvino-genai PyQt5 faster-whisper pyannote.audio librosa 
 
 ## Configuración
 
-Edita `config.py`:
+Configura tu token de Hugging Face en `.env` (no en `config.py`):
 
-```python
-WHISPER_MODEL = "large-v3-turbo"  # tiny, base, small, large-v3-turbo
-LANGUAGE = None                   # None = auto, "es", "en", "fr", etc.
-HF_TOKEN = "hf_tu_token"         # Para diarización
+```dotenv
+# .env
+HF_TOKEN=hf_tu_token_aquí
 ```
 
 ### Token de Hugging Face (diarización)
@@ -106,7 +105,7 @@ HF_TOKEN = "hf_tu_token"         # Para diarización
 2. Ve a [Settings → Access Tokens](https://huggingface.co/settings/tokens)
 3. Crea un token de lectura
 4. Acepta los términos de [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
-5. Pega el token en `config.py`
+5. Pega el token en tu archivo `.env`
 
 ## Arquitectura
 
